@@ -18,14 +18,12 @@
 
 #include "config.h"
 
-// The NMEA2000_esp32 backend reads these before NMEA2000_CAN.h is included.
-#define ESP32_CAN_TX_PIN N2K_TX_PIN
-#define ESP32_CAN_RX_PIN N2K_RX_PIN
-
 #include <Arduino.h>
 #include <math.h>
-#include <NMEA2000_CAN.h>   // selects the ESP32 TWAI backend
 #include <N2kMessages.h>
+#include "N2kTwai.h"
+
+static tNMEA2000_twai NMEA2000(N2K_TX_PIN, N2K_RX_PIN);
 
 static const unsigned long kTxPGNs[] PROGMEM = {
     127250L, 128259L, 128267L, 129025L, 129026L, 130306L, 0};
