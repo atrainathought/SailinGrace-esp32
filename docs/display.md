@@ -93,10 +93,22 @@ the header show which page is open.
   apparent wind arrow at the AWA bearing (bow at top centre). The arrow points
   inward, snaps to 5°, and is green for starboard, red for port, and grey when
   stale. The AWA tile uses the same colours for its S/P suffix.
+- **SailinGrace:** the app's own outputs, from `GET /api/state` on the laptop
+  (`SG_HOST.local:SG_PORT`, default `TrainAThought.local:8100`), polled once a
+  second from a background task so a slow or missing app never stalls the
+  screen. Tiles: polar %, recommended heading (corner shows the turn, `<12°`
+  red to port, `12°>` green to starboard), expected VMG, TWS, TWA, current
+  (drift, set); strip: recommended sail, sail up, helm. The wind ring adds
+  SailinGrace's expected AWA (yellow outline, points in) and the recommended
+  heading relative to the bow (white, points out). Fields the app returns as
+  null show `--`; recommended heading, expected VMG/AWA need an active route.
+  The app must listen on the LAN (`uvicorn ... --host 0.0.0.0`), which exposes
+  its whole API to that network.
 - **Data flow:** one row per subscribed path showing the value, update rate,
   `$source` and age. A footer shows the overall delta rate, uptime and IP.
 - **Status:** WiFi SSID/RSSI, IP, server (`trainapi4.local` IP:port), stream
-  state, delta rate, live path count, heap (free and minimum) and uptime.
+  state, delta rate, live path count, heap (free and minimum) and uptime,
+  plus the SailinGrace feed (address, last HTTP code, age).
 
 ## LED
 
@@ -110,5 +122,4 @@ the header show which page is open.
 ## Not yet
 
 - ⏳ SD logging (backlog).
-- ⏳ SailinGrace outputs (design pending).
 - ⏳ Pi as a WiFi access point. For now the display joins the house WiFi.
