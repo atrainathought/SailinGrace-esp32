@@ -24,6 +24,10 @@ firmware that turns the same ESP32 into an NMEA 2000 *sensor simulator* for
 bench-testing the Pi relay (see SailinGrace-pi `docs/bench_test.md`). Bench
 only — never on a live boat bus.
 
+**Bench display:** [`firmware-display/`](firmware-display/) is a read-only
+SignalK instrument display for an ESP32-2432S028 touchscreen. It's for demos
+only. See [`docs/display.md`](docs/display.md).
+
 ## Why this exists
 
 - **Pi 5/4 is overkill** for boats where we only want a passive log.
