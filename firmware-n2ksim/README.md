@@ -62,10 +62,14 @@ the Pi or the laptop adapter.
 
 ## Versions
 
-Pinned to `espressif32@6.9.0` (Arduino-ESP32 core 2.0.17),
-`NMEA2000-library@4.25.1`, `NMEA2000_esp32@1.0.3`. `NMEA2000_esp32` does not
-compile on Arduino core 3.x. Moving to an ESP32-S3 or core 3.x means switching
-the CAN backend to a TWAI-driver one (e.g. `NMEA2000_esp32xx`).
+Pinned to `espressif32@6.9.0` (Arduino-ESP32 core 2.0.17) and
+`NMEA2000-library@4.25.1`. CAN goes through the ESP-IDF TWAI driver via
+[`src/N2kTwai.h`](src/N2kTwai.h). The earlier backend, `NMEA2000_esp32@1.0.3`,
+writes the controller's registers directly and never transmitted on an
+ESP32-D0WD-V3 (rev 3.1): the controller sat in "transmitting" and GPIO 32
+never toggled, while the IDF driver works on the same pins and transceiver.
 
-Status: **build-verified** for `featheresp32` and `esp32dev`; not yet run on
-hardware.
+Status: **build-verified** for `featheresp32` and `esp32dev`. Run on a bench
+backbone on an ESP32 DevKit V1 (`-e esp32dev`, 2026-12-01) with two Pis
+(SailinGrace-pi `docs/usb_bench_test.md` Phase 2): all PGNs at their rates,
+address claim, ISO NAME conflict resolution and product info (126996) verified.
