@@ -29,3 +29,6 @@ data/captures/
 
 # N2K bench simulator
 firmware-n2ksim/.pio/
+
+# Bench instrument display
+firmware-display/.pio/
