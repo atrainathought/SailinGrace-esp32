@@ -25,3 +25,11 @@
 
 // Speaker amp enable, active LOW — held HIGH (off): no audio yet
 #define AUDIO_EN            4
+
+// SignalK server (the Pi). Resolved as SK_HOST.local over mDNS.
+#ifndef SK_HOST
+#define SK_HOST            "trainapi4"
+#endif
+#define SK_PORT            3000
+#define SK_MIN_PERIOD_MS   200     // per-path update cap requested from the server
+#define STALE_S            5       // grey a value out after this long with no update

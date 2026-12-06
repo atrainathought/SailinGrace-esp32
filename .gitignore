@@ -32,3 +32,4 @@ firmware-n2ksim/.pio/
 
 # Bench instrument display
 firmware-display/.pio/
+firmware-display/src/secrets.h
