@@ -138,6 +138,28 @@ static Item* findItem(const char* path) {
   return nullptr;
 }
 
+static bool isStale(const Item& it) {
+  return !it.lastMs || (millis() - it.lastMs) / 1000 >= STALE_S;
+}
+
+// True wind (water-referenced) from STW/AWS/AWA; the Pi doesn't compute it.
+// A fresh server value wins over ours.
+static void calcTrueWind(uint32_t now) {
+  const Item &stw = items[0], &aws = items[1], &awa = items[2];
+  if (isStale(stw) || isStale(aws) || isStale(awa)) return;
+  const float x = aws.value * cosf(awa.value) - stw.value;
+  const float y = aws.value * sinf(awa.value);
+  const float tw[2] = {hypotf(x, y), atan2f(y, x)};
+  for (int i = 0; i < 2; i++) {
+    Item& it = items[3 + i];
+    if (!isStale(it) && strcmp(it.src, "calc") != 0) continue;
+    it.value = tw[i];
+    strcpy(it.src, "calc");
+    it.lastMs = now;
+    it.count++;
+  }
+}
+
 static void handleDelta(uint8_t* payload, size_t len) {
   JsonDocument doc;
   if (deserializeJson(doc, payload, len)) return;
@@ -145,6 +167,7 @@ static void handleDelta(uint8_t* payload, size_t len) {
   if (updates.isNull()) return;                // hello message, etc.
   msgCount++;
   const uint32_t now = millis();
+  bool windIn = false;
   for (JsonObject u : updates) {
     const char* src = u["$source"] | "";
     for (JsonObject v : u["values"].as<JsonArray>()) {
@@ -162,8 +185,10 @@ static void handleDelta(uint8_t* payload, size_t len) {
       it->lastMs = now;
       it->count++;
       lastDataMs = now;
+      if (it <= &items[2]) windIn = true;     // STW, AWS or AWA
     }
   }
+  if (windIn) calcTrueWind(now);
 }
 
 static void subscribe() {
@@ -259,10 +284,6 @@ static void drawDeg(LGFX_Sprite& sp, const char* str, int x, int y, bool right) 
 
 enum Page : uint8_t { PAGE_INSTR, PAGE_FLOW, PAGE_STATUS, N_PAGES };
 static uint8_t page = PAGE_INSTR;
-
-static bool isStale(const Item& it) {
-  return !it.lastMs || (millis() - it.lastMs) / 1000 >= STALE_S;
-}
 
 static void drawHeader() {
   row.fillScreen(TFT_NAVY);
