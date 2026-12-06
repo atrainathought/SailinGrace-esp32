@@ -322,7 +322,17 @@ static void drawFooter() {
 
 // ── Instruments page ──────────────────────────────────────────────────
 static LGFX_Sprite tile(&lcd);
-static const int TILE_W = 106, TILE_H = 94, TILE_Y = 21;
+// Wind ring: a band around the tiles. An arrow on it sits where the apparent
+// wind comes from (bow = top centre) and points in: green starboard, red port.
+static const int RING = 10;                   // band thickness
+static const int RING_T = 20, RING_B = 220;   // between header and bottom strip
+static const uint16_t RING_BG = 0x0841;
+static bool ringDirty = true;                 // band needs a full repaint
+static bool arrowShown = false;
+static int arrowPts[6];
+static uint16_t arrowColor;
+
+static const int TILE_W = 99, TILE_H = 89, TILE_Y = RING_T + RING;
 // items[] indices: STW, AWS, AWA, HDG, SOG, DPT
 static const int TILE_ITEMS[6] = {0, 1, 2, 5, 6, 8};
 
@@ -357,12 +367,70 @@ static void drawTile(int slot) {
   tile.setFont(&fonts::FreeSansBold24pt7b);
   tile.setTextDatum(middle_center);
   tile.setTextColor(stale ? TFT_DARKGREY : TFT_WHITE);
+  if (tile.textWidth(num) > TILE_W - 4) tile.setFont(&fonts::FreeSansBold18pt7b);
   tile.drawString(num, TILE_W / 2, TILE_H / 2 + 8);
-  tile.pushSprite((slot % 3) * (TILE_W + 1), TILE_Y + (slot / 3) * (TILE_H + 1));
+  tile.pushSprite(RING + (slot % 3) * (TILE_W + 1), TILE_Y + (slot / 3) * (TILE_H + 1));
+}
+
+// Where a ray from the ring centre at angle a (radians, clockwise from the
+// bow) meets the rectangle inset by `inset` from the ring's outer edge.
+static void ringPoint(float a, int inset, int& x, int& y) {
+  const float s = sinf(a), c = cosf(a);
+  const float cy = (RING_T + RING_B) / 2.f;
+  const float hw = 160.f - inset, hh = (RING_B - RING_T) / 2.f - inset;
+  float t = 1e9f;
+  if (fabsf(s) > 1e-3f) t = hw / fabsf(s);
+  if (fabsf(c) > 1e-3f) t = fminf(t, hh / fabsf(c));
+  x = lroundf(160.f + s * t);
+  y = lroundf(cy - c * t);
+}
+
+static void drawRingTicks() {                 // every 30°, longer at the bow
+  for (int d = 0; d < 360; d += 30) {
+    int x0, y0, x1, y1;
+    ringPoint(d / 57.29578f, 0, x0, y0);
+    ringPoint(d / 57.29578f, d == 0 ? RING : 3, x1, y1);
+    lcd.drawLine(x0, y0, x1, y1, TFT_LIGHTGREY);
+  }
+}
+
+static void drawWindRing() {
+  if (ringDirty) {
+    lcd.fillRect(0, RING_T, 320, RING, RING_BG);
+    lcd.fillRect(0, RING_B - RING, 320, RING, RING_BG);
+    lcd.fillRect(0, RING_T, RING, RING_B - RING_T, RING_BG);
+    lcd.fillRect(320 - RING, RING_T, RING, RING_B - RING_T, RING_BG);
+    drawRingTicks();
+    ringDirty = false;
+    arrowShown = false;
+  }
+  const Item& awa = items[2];
+  int p[6];
+  uint16_t color = 0;
+  if (awa.lastMs) {
+    const float step = 5.f / 57.29578f;       // snap to 5°
+    const float a = roundf(awa.value / step) * step;   // SignalK: + starboard, − port
+    ringPoint(a, RING - 1, p[0], p[1]);       // tip, pointing in
+    ringPoint(a - 0.09f, 0, p[2], p[3]);      // base on the outer edge, ±5°
+    ringPoint(a + 0.09f, 0, p[4], p[5]);
+    color = isStale(awa) ? TFT_DARKGREY : (a < 0 ? TFT_RED : TFT_GREEN);
+  }
+  if (arrowShown && awa.lastMs && color == arrowColor && !memcmp(p, arrowPts, sizeof(p))) return;
+  if (arrowShown) {
+    lcd.fillTriangle(arrowPts[0], arrowPts[1], arrowPts[2], arrowPts[3], arrowPts[4], arrowPts[5], RING_BG);
+    drawRingTicks();
+    arrowShown = false;
+  }
+  if (!awa.lastMs) return;
+  lcd.fillTriangle(p[0], p[1], p[2], p[3], p[4], p[5], color);
+  memcpy(arrowPts, p, sizeof(p));
+  arrowColor = color;
+  arrowShown = true;
 }
 
 static void drawInstruments() {
   for (int i = 0; i < 6; i++) drawTile(i);
+  drawWindRing();
   // Bottom strip: COG and position
   const Item& cog = items[7];
   const Item& pos = items[9];
@@ -496,6 +564,7 @@ void loop() {
     lastTapMs = now;
     page = (page + 1) % N_PAGES;
     lcd.fillScreen(TFT_BLACK);
+    ringDirty = true;
     lastDrawMs = 0;                            // redraw now
   }
   wasTouched = touched;
