@@ -1,10 +1,11 @@
-// SailinGrace bench instrument display — stage 2: SignalK data flow.
+// SailinGrace bench instrument display.
 //
 // Joins WiFi, resolves the Pi (SK_HOST.local) over mDNS, opens the SignalK
 // WebSocket with subscribe=none, then subscribes to the instrument paths it
-// shows. The data-flow screen lists each path: value (converted from SI),
-// update rate, $source and age — enough to see data moving bus → Pi → here.
-// Read-only: never writes to the server.
+// shows. Read-only: never writes to the server. Tap the screen to cycle:
+//   Instruments — big-number tiles (STW, AWS, AWA, HDG, SOG, DPT) + COG/POS
+//   Data flow   — per path: value, update rate, $source, age
+//   Status      — WiFi, server, stream, heap, uptime
 //
 // RGB LED: red = no WiFi · blue = WiFi, no SignalK · green = data flowing ·
 // yellow = SignalK connected but no data in 5 s.
@@ -256,6 +257,13 @@ static void drawDeg(LGFX_Sprite& sp, const char* str, int x, int y, bool right) 
   }
 }
 
+enum Page : uint8_t { PAGE_INSTR, PAGE_FLOW, PAGE_STATUS, N_PAGES };
+static uint8_t page = PAGE_INSTR;
+
+static bool isStale(const Item& it) {
+  return !it.lastMs || (millis() - it.lastMs) / 1000 >= STALE_S;
+}
+
 static void drawHeader() {
   row.fillScreen(TFT_NAVY);
   row.setTextColor(TFT_WHITE);
@@ -268,6 +276,11 @@ static void drawHeader() {
   snprintf(buf, sizeof(buf), "%s %s", SK_HOST, wsUp ? "connected" : (wsBegun ? "connecting" : "resolving"));
   row.setTextColor(wsUp ? TFT_GREENYELLOW : TFT_ORANGE);
   row.drawRightString(buf, 316, 2);
+  for (int i = 0; i < N_PAGES; i++) {          // page dots
+    const int cx = 128 + i * 10;
+    if (i == page) row.fillCircle(cx, 10, 3, TFT_WHITE);
+    else           row.drawCircle(cx, 10, 3, TFT_LIGHTGREY);
+  }
   row.pushSprite(0, 0);
 }
 
@@ -307,6 +320,119 @@ static void drawFooter() {
   row.pushSprite(0, 240 - ROW_H);
 }
 
+// ── Instruments page ──────────────────────────────────────────────────
+static LGFX_Sprite tile(&lcd);
+static const int TILE_W = 106, TILE_H = 94, TILE_Y = 21;
+// items[] indices: STW, AWS, AWA, HDG, SOG, DPT
+static const int TILE_ITEMS[6] = {0, 1, 2, 5, 6, 8};
+
+static void drawTile(int slot) {
+  const Item& it = items[TILE_ITEMS[slot]];
+  const bool stale = isStale(it);
+  tile.fillScreen(0x18E3);
+  tile.setFont(&fonts::Font2);
+  tile.setTextDatum(top_left);
+  tile.setTextColor(TFT_CYAN);
+  tile.drawString(it.label, 5, 4);
+
+  char unit[8] = "";
+  uint16_t unitColor = TFT_LIGHTGREY;
+  char num[16];
+  float d = it.value * 57.29578f;
+  switch (it.kind) {
+    case SPEED:     snprintf(num, sizeof(num), "%.1f", it.value * 1.943844f); strcpy(unit, "kn"); break;
+    case DEPTH:     snprintf(num, sizeof(num), "%.1f", it.value); strcpy(unit, "m"); break;
+    case ANGLE:     snprintf(num, sizeof(num), "%03.0f", fmodf(d + 360.f, 360.f)); strcpy(unit, "\xB0M"); break;
+    case ANGLE_REL:
+      snprintf(num, sizeof(num), "%.0f", fabsf(d));
+      strcpy(unit, d < 0 ? "\xB0 P" : "\xB0 S");
+      unitColor = d < 0 ? TFT_RED : TFT_GREEN;   // port red, starboard green
+      break;
+    default:        num[0] = '\0'; break;
+  }
+  if (!it.lastMs) strcpy(num, "--");
+  tile.setTextColor(stale ? TFT_DARKGREY : unitColor);
+  drawDeg(tile, unit, TILE_W - 5, 4, true);
+
+  tile.setFont(&fonts::FreeSansBold24pt7b);
+  tile.setTextDatum(middle_center);
+  tile.setTextColor(stale ? TFT_DARKGREY : TFT_WHITE);
+  tile.drawString(num, TILE_W / 2, TILE_H / 2 + 8);
+  tile.pushSprite((slot % 3) * (TILE_W + 1), TILE_Y + (slot / 3) * (TILE_H + 1));
+}
+
+static void drawInstruments() {
+  for (int i = 0; i < 6; i++) drawTile(i);
+  // Bottom strip: COG and position
+  const Item& cog = items[7];
+  const Item& pos = items[9];
+  char buf[48];
+  row.fillScreen(TFT_BLACK);
+  row.setTextColor(TFT_CYAN);
+  row.drawString("COG", 4, 2);
+  if (cog.lastMs) snprintf(buf, sizeof(buf), "%03.0f\xB0", fmodf(cog.value * 57.29578f + 360.f, 360.f));
+  else            strcpy(buf, "--");
+  row.setTextColor(isStale(cog) ? TFT_DARKGREY : TFT_WHITE);
+  drawDeg(row, buf, 40, 2, false);
+  row.setTextColor(TFT_CYAN);
+  row.drawString("POS", 104, 2);
+  fmtValue(pos, buf, sizeof(buf));
+  row.setTextColor(isStale(pos) ? TFT_DARKGREY : TFT_WHITE);
+  row.drawString(buf, 140, 2);
+  row.pushSprite(0, 240 - ROW_H);
+}
+
+// ── Status page ───────────────────────────────────────────────────────
+static void statusLine(int i, const char* label, const char* value, uint16_t color = TFT_WHITE) {
+  row.fillScreen(i % 2 ? 0x1082 : TFT_BLACK);
+  row.setTextColor(TFT_CYAN);
+  row.drawString(label, 4, 2);
+  row.setTextColor(color);
+  row.drawString(value, 80, 2);
+  row.pushSprite(0, TABLE_Y + i * ROW_H);
+}
+
+static void drawStatus() {
+  char buf[64];
+  const bool wifiUp = WiFi.status() == WL_CONNECTED;
+  snprintf(buf, sizeof(buf), "%s  %d dBm", WIFI_SSID, wifiUp ? WiFi.RSSI() : 0);
+  statusLine(0, "WiFi", wifiUp ? buf : "not connected", wifiUp ? TFT_WHITE : TFT_ORANGE);
+  statusLine(1, "IP", wifiUp ? WiFi.localIP().toString().c_str() : "--");
+  snprintf(buf, sizeof(buf), "%s.local  %s:%d", SK_HOST, wsBegun ? skIp.toString().c_str() : "?", SK_PORT);
+  statusLine(2, "Server", buf);
+  statusLine(3, "Stream", wsUp ? "connected" : (wsBegun ? "connecting" : "resolving"),
+             wsUp ? TFT_GREENYELLOW : TFT_ORANGE);
+  snprintf(buf, sizeof(buf), "%.1f/s", msgRate);
+  statusLine(4, "Deltas", buf);
+  int live = 0;
+  for (int i = 0; i < N_ITEMS; i++) if (!isStale(items[i])) live++;
+  snprintf(buf, sizeof(buf), "%d of %d live", live, N_ITEMS);
+  statusLine(5, "Paths", buf);
+  snprintf(buf, sizeof(buf), "free %u KB  (min %u KB)",
+           (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getMinFreeHeap() / 1024));
+  statusLine(6, "Heap", buf);
+  const uint32_t up = millis() / 1000;
+  snprintf(buf, sizeof(buf), "%luh %02lum %02lus", (unsigned long)(up / 3600),
+           (unsigned long)(up / 60 % 60), (unsigned long)(up % 60));
+  statusLine(7, "Uptime", buf);
+  row.fillScreen(TFT_BLACK);
+  row.setTextColor(TFT_DARKGREY);
+  row.drawCenterString("tap to change page", 160, 2);
+  row.pushSprite(0, 240 - ROW_H);
+}
+
+static void drawPage() {
+  drawHeader();
+  switch (page) {
+    case PAGE_INSTR:  drawInstruments(); break;
+    case PAGE_FLOW:
+      for (int i = 0; i < N_ITEMS; i++) drawRow(i);
+      drawFooter();
+      break;
+    case PAGE_STATUS: drawStatus(); break;
+  }
+}
+
 static void updateLed() {
   if (WiFi.status() != WL_CONNECTED)            rgb(true, false, false);
   else if (!wsUp)                               rgb(false, false, true);
@@ -318,7 +444,7 @@ static void updateLed() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\nSailinGrace display — SignalK data flow");
+  Serial.println("\nSailinGrace display");
 
   pinMode(AUDIO_EN, OUTPUT);  digitalWrite(AUDIO_EN, HIGH);   // amp off
   pinMode(RGB_R, OUTPUT); pinMode(RGB_G, OUTPUT); pinMode(RGB_B, OUTPUT);
@@ -331,6 +457,8 @@ void setup() {
   row.setColorDepth(16);
   row.createSprite(320, ROW_H);
   row.setFont(&fonts::Font2);
+  tile.setColorDepth(16);
+  tile.createSprite(TILE_W, TILE_H);
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -359,12 +487,22 @@ void loop() {
     lastRateMs = now;
   }
 
-  static uint32_t lastDrawMs = 0;
+  // Tap (press edge, debounced) → next page.
+  static bool wasTouched = false;
+  static uint32_t lastTapMs = 0, lastDrawMs = 0;
+  int32_t tx, ty;
+  const bool touched = lcd.getTouch(&tx, &ty);
+  if (touched && !wasTouched && now - lastTapMs > 300) {
+    lastTapMs = now;
+    page = (page + 1) % N_PAGES;
+    lcd.fillScreen(TFT_BLACK);
+    lastDrawMs = 0;                            // redraw now
+  }
+  wasTouched = touched;
+
   if (now - lastDrawMs >= 500) {
     lastDrawMs = now;
-    drawHeader();
-    for (int i = 0; i < N_ITEMS; i++) drawRow(i);
-    drawFooter();
+    drawPage();
     updateLed();
   }
   delay(2);
