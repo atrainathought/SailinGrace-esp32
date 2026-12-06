@@ -32,6 +32,10 @@
 #endif
 #define SK_PORT            3000
 #define SK_MIN_PERIOD_MS   200     // per-path update cap requested from the server
+#define SK_RECONNECT_MS    5000    // socket reconnect cadence
+#define SK_PING_MS         15000   // heartbeat ping; 2 missed pongs drop the socket
+#define SK_PONG_MS         3000
+#define SK_RELOOKUP_MS     30000   // stream down this long → look the Pi up again
 #define STALE_S            5       // grey a value out after this long with no update
 
 // SailinGrace app (laptop), polled for its live state: GET /api/state.
@@ -42,3 +46,4 @@
 #endif
 #define SG_PORT            8100
 #define SG_POLL_MS         1000
+#define SG_RELOOKUP_FAILS  5       // connect errors in a row → look the laptop up again

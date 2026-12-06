@@ -130,8 +130,9 @@ static const int N_ITEMS = sizeof(items) / sizeof(items[0]);
 static WebSocketsClient ws;
 static bool     wsBegun   = false;
 static bool     wsUp      = false;
+static uint32_t wsDownSinceMs = 0;  // socket begun but not up since then; 0 = up
 static IPAddress skIp;
-static uint32_t lastResolveMs = 0;
+static volatile bool skResolved = false;   // sgTask sets it once skIp is valid; loop() clears it to ask for a fresh lookup
 static uint32_t msgCount  = 0;     // deltas since the last rate tick
 static float    msgRate   = 0;
 static uint32_t lastDataMs = 0;
@@ -209,16 +210,29 @@ static volatile int  sgHttp = 0;    // last HTTP code (<0 = connect error)
 
 static float jf(JsonVariant v) { return v.is<float>() ? v.as<float>() : NAN; }
 
+// Background task: owns every mDNS lookup (the Pi's and the laptop's), so two
+// queries never overlap and the screen never waits on one; then polls the app.
 static void sgTask(void*) {
+  int sgFails = 0;                  // connect errors in a row
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(SG_POLL_MS));
-    // Wait for the Pi lookup first so two mDNS queries never overlap.
-    if (WiFi.status() != WL_CONNECTED || !wsBegun) continue;
+    if (WiFi.status() != WL_CONNECTED) continue;
+    if (!skResolved) {
+      IPAddress ip = MDNS.queryHost(SK_HOST, 2000);
+      if (ip == IPAddress()) {
+        Serial.printf("mDNS: %s.local not found, retrying\n", SK_HOST);
+      } else {
+        skIp = ip;
+        skResolved = true;
+        Serial.printf("mDNS: %s.local = %s\n", SK_HOST, ip.toString().c_str());
+      }
+    }
     if (!sgResolved) {
       IPAddress ip = MDNS.queryHost(SG_HOST, 2000);
       if (ip == IPAddress()) continue;
       sgIp = ip;
       sgResolved = true;
+      sgFails = 0;
       Serial.printf("mDNS: %s.local = %s\n", SG_HOST, ip.toString().c_str());
     }
     HTTPClient http;
@@ -228,6 +242,12 @@ static void sgTask(void*) {
     const int code = http.GET();
     if (code != sgHttp) Serial.printf("SailinGrace: HTTP %d\n", code);
     sgHttp = code;
+    // The laptop may have a new address: look it up again after a run of failures.
+    if (code >= 0) sgFails = 0;
+    else if (++sgFails >= SG_RELOOKUP_FAILS) {
+      Serial.printf("SailinGrace: no answer %d times, looking up %s.local again\n", sgFails, SG_HOST);
+      sgResolved = false;
+    }
     if (code == 200) {
       JsonDocument doc;
       if (!deserializeJson(doc, http.getStream())) {
@@ -300,21 +320,32 @@ static void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
   }
 }
 
-// Resolve SK_HOST over mDNS (retried until it works), then start the socket.
+// Start the socket once sgTask has resolved SK_HOST. The heartbeat drops a
+// connection the Pi stopped answering on (power or WiFi lost without a close),
+// so the library reconnects and resubscribes. If the stream stays down for
+// SK_RELOOKUP_MS, the Pi may have a new address: drop the socket and look it
+// up again.
 static void ensureSignalK() {
-  if (wsBegun || WiFi.status() != WL_CONNECTED) return;
-  if (lastResolveMs && millis() - lastResolveMs < 5000) return;
-  lastResolveMs = millis();
-  skIp = MDNS.queryHost(SK_HOST, 2000);
-  if (skIp == IPAddress(0, 0, 0, 0)) {
-    Serial.printf("mDNS: %s.local not found, retrying\n", SK_HOST);
+  if (WiFi.status() != WL_CONNECTED) return;
+  const uint32_t now = millis();
+  if (wsBegun) {
+    if (wsUp) { wsDownSinceMs = 0; return; }
+    if (!wsDownSinceMs) wsDownSinceMs = now;
+    if (now - wsDownSinceMs < SK_RELOOKUP_MS) return;
+    Serial.printf("SignalK: no stream for %lus, looking up %s.local again\n",
+                  (unsigned long)(SK_RELOOKUP_MS / 1000), SK_HOST);
+    ws.disconnect();
+    wsBegun = false;
+    skResolved = false;
     return;
   }
-  Serial.printf("mDNS: %s.local = %s\n", SK_HOST, skIp.toString().c_str());
+  if (!skResolved) return;
   ws.begin(skIp.toString(), SK_PORT, "/signalk/v1/stream?subscribe=none");
   ws.onEvent(wsEvent);
-  ws.setReconnectInterval(3000);
+  ws.setReconnectInterval(SK_RECONNECT_MS);
+  ws.enableHeartbeat(SK_PING_MS, SK_PONG_MS, 2);
   wsBegun = true;
+  wsDownSinceMs = now;
 }
 
 // ── Drawing ───────────────────────────────────────────────────────────

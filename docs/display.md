@@ -1,6 +1,6 @@
 # Bench instrument display
 
-**Last Updated**: 2026-12-05
+**Last Updated**: 2026-12-06
 
 Firmware in [`../firmware-display/`](../firmware-display/) for an
 ESP32-2432S028 ("Cheap Yellow Display"). It shows live SignalK data from
@@ -54,10 +54,18 @@ WebSockets and ArduinoJson.
 ## Data path
 
 1. Joins house WiFi in STA mode and advertises itself over mDNS as `sg-display`.
-2. Resolves `trainapi4.local` over mDNS (`SK_HOST`), retrying every 5 s until
-   it gets an answer.
+2. Resolves `trainapi4.local` over mDNS (`SK_HOST`) from a background task,
+   retrying until it gets an answer. The same task resolves the laptop, so the
+   screen never waits on a lookup and the SailinGrace page works without the
+   Pi.
 3. Opens `ws://<ip>:3000/signalk/v1/stream?subscribe=none` and reconnects
-   every 3 s if the connection drops.
+   every 5 s if the connection drops. A heartbeat ping every 15 s drops a
+   connection the Pi has stopped answering (power or WiFi lost without a
+   close) after two missed pongs, so the display reconnects instead of
+   showing frozen values as "connected". If the stream stays down for 30 s,
+   the display looks the Pi up again in case it has a new address. Each
+   reconnect attempt to an unreachable Pi stalls the screen for up to 1 s
+   (`WEBSOCKETS_TCP_TIMEOUT`).
 4. On connect, sends one subscribe message for context `vessels.self` with
    `policy: instant` and `minPeriod: 200` ms for each of these paths:
 
@@ -92,7 +100,9 @@ the header show which page is open.
   DPT, with a COG/POS strip along the bottom. A ring around the tiles shows an
   apparent wind arrow at the AWA bearing (bow at top centre). The arrow points
   inward, snaps to 5°, and is green for starboard, red for port, and grey when
-  stale. The AWA tile uses the same colours for its S/P suffix.
+  stale. The AWA tile uses the same colours for its S/P suffix. When the
+  SailinGrace app is answering, the ring also shows its expected AWA and
+  recommended heading, as on the SailinGrace page.
 - **SailinGrace:** the app's own outputs, from `GET /api/state` on the laptop
   (`SG_HOST.local:SG_PORT`, default `TrainAThought.local:8100`), polled once a
   second from a background task so a slow or missing app never stalls the
@@ -103,7 +113,8 @@ the header show which page is open.
   heading relative to the bow (white, points out). Fields the app returns as
   null show `--`; recommended heading, expected VMG/AWA need an active route.
   The app must listen on the LAN (`uvicorn ... --host 0.0.0.0`), which exposes
-  its whole API to that network.
+  its whole API to that network. After 5 failed polls in a row the display
+  looks the laptop up again, in case its address changed.
 - **Data flow:** one row per subscribed path showing the value, update rate,
   `$source` and age. A footer shows the overall delta rate, uptime and IP.
 - **Status:** WiFi SSID/RSSI, IP, server (`trainapi4.local` IP:port), stream
