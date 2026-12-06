@@ -33,3 +33,12 @@
 #define SK_PORT            3000
 #define SK_MIN_PERIOD_MS   200     // per-path update cap requested from the server
 #define STALE_S            5       // grey a value out after this long with no update
+
+// SailinGrace app (laptop), polled for its live state: GET /api/state.
+// Resolved as SG_HOST.local over mDNS. The app must listen on the LAN
+// (uvicorn --host 0.0.0.0), not just 127.0.0.1.
+#ifndef SG_HOST
+#define SG_HOST            "TrainAThought"
+#endif
+#define SG_PORT            8100
+#define SG_POLL_MS         1000

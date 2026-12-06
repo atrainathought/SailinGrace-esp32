@@ -4,6 +4,9 @@
 // WebSocket with subscribe=none, then subscribes to the instrument paths it
 // shows. Read-only: never writes to the server. Tap the screen to cycle:
 //   Instruments — big-number tiles (STW, AWS, AWA, HDG, SOG, DPT) + COG/POS
+//   SailinGrace — the app's live state (GET /api/state on the laptop, polled
+//                 from a background task): polar %, recommended heading,
+//                 expected VMG, true wind, current, sails
 //   Data flow   — per path: value, update rate, $source, age
 //   Status      — WiFi, server, stream, heap, uptime
 //
@@ -15,6 +18,7 @@
 #include <ESPmDNS.h>
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
+#include <HTTPClient.h>
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 
@@ -191,6 +195,76 @@ static void handleDelta(uint8_t* payload, size_t len) {
   if (windIn) calcTrueWind(now);
 }
 
+// ── SailinGrace state (polled by sgTask on core 0) ───────────────────
+struct SgState {
+  float    polar, recHdg, hdg, expVmg, expAwa, tws, twa, curKt, curSet;  // NAN = null
+  char     sail[12], sailUp[12], helm[16];
+  uint32_t lastMs;              // last good poll; 0 = never
+};
+static SgState sg = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+static portMUX_TYPE sgMux = portMUX_INITIALIZER_UNLOCKED;
+static IPAddress sgIp;
+static volatile bool sgResolved = false;
+static volatile int  sgHttp = 0;    // last HTTP code (<0 = connect error)
+
+static float jf(JsonVariant v) { return v.is<float>() ? v.as<float>() : NAN; }
+
+static void sgTask(void*) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(SG_POLL_MS));
+    // Wait for the Pi lookup first so two mDNS queries never overlap.
+    if (WiFi.status() != WL_CONNECTED || !wsBegun) continue;
+    if (!sgResolved) {
+      IPAddress ip = MDNS.queryHost(SG_HOST, 2000);
+      if (ip == IPAddress()) continue;
+      sgIp = ip;
+      sgResolved = true;
+      Serial.printf("mDNS: %s.local = %s\n", SG_HOST, ip.toString().c_str());
+    }
+    HTTPClient http;
+    http.setConnectTimeout(800);
+    http.setTimeout(800);
+    http.begin(sgIp.toString(), SG_PORT, "/api/state");
+    const int code = http.GET();
+    if (code != sgHttp) Serial.printf("SailinGrace: HTTP %d\n", code);
+    sgHttp = code;
+    if (code == 200) {
+      JsonDocument doc;
+      if (!deserializeJson(doc, http.getStream())) {
+        SgState s;
+        s.polar  = jf(doc["polar_pct"]);
+        s.recHdg = jf(doc["rec_heading_deg"]);
+        s.hdg    = jf(doc["hdg_deg"]);
+        s.expVmg = jf(doc["expected_vmg_kt"]);
+        s.expAwa = jf(doc["expected_awa_deg"]);
+        s.tws    = jf(doc["tws_kt"]);
+        s.twa    = jf(doc["twa_deg"]);
+        s.curKt  = jf(doc["current_speed_kt"]);
+        s.curSet = jf(doc["current_set_deg"]);
+        strlcpy(s.sail,   doc["sail"]    | "--", sizeof(s.sail));
+        strlcpy(s.sailUp, doc["sail_up"] | "--", sizeof(s.sailUp));
+        strlcpy(s.helm,   doc["helm"]    | "--", sizeof(s.helm));
+        s.lastMs = millis();
+        portENTER_CRITICAL(&sgMux);
+        sg = s;
+        portEXIT_CRITICAL(&sgMux);
+      }
+    }
+    http.end();
+  }
+}
+
+static SgState sgSnapshot() {
+  portENTER_CRITICAL(&sgMux);
+  SgState s = sg;
+  portEXIT_CRITICAL(&sgMux);
+  return s;
+}
+
+static bool sgStale(const SgState& s) {
+  return !s.lastMs || (millis() - s.lastMs) / 1000 >= STALE_S;
+}
+
 static void subscribe() {
   JsonDocument doc;
   doc["context"] = "vessels.self";
@@ -282,7 +356,7 @@ static void drawDeg(LGFX_Sprite& sp, const char* str, int x, int y, bool right) 
   }
 }
 
-enum Page : uint8_t { PAGE_INSTR, PAGE_FLOW, PAGE_STATUS, N_PAGES };
+enum Page : uint8_t { PAGE_INSTR, PAGE_SG, PAGE_FLOW, PAGE_STATUS, N_PAGES };
 static uint8_t page = PAGE_INSTR;
 
 static void drawHeader() {
@@ -349,22 +423,36 @@ static const int RING = 10;                   // band thickness
 static const int RING_T = 20, RING_B = 220;   // between header and bottom strip
 static const uint16_t RING_BG = 0x0841;
 static bool ringDirty = true;                 // band needs a full repaint
-static bool arrowShown = false;
-static int arrowPts[6];
-static uint16_t arrowColor;
+// Markers: the live AWA arrow (filled, points in); SailinGrace's expected AWA
+// (yellow outline, points in) and recommended heading relative to the bow
+// (white, points out).
+struct Marker { int p[6]; uint16_t color; bool hollow; };
+static Marker shown[3];
+static int nShown = 0;
 
 static const int TILE_W = 99, TILE_H = 89, TILE_Y = RING_T + RING;
 // items[] indices: STW, AWS, AWA, HDG, SOG, DPT
 static const int TILE_ITEMS[6] = {0, 1, 2, 5, 6, 8};
 
-static void drawTile(int slot) {
-  const Item& it = items[TILE_ITEMS[slot]];
-  const bool stale = isStale(it);
+static void pushTile(int slot, const char* label, const char* unit, uint16_t unitColor,
+                     const char* num, bool stale) {
   tile.fillScreen(0x18E3);
   tile.setFont(&fonts::Font2);
   tile.setTextDatum(top_left);
   tile.setTextColor(TFT_CYAN);
-  tile.drawString(it.label, 5, 4);
+  tile.drawString(label, 5, 4);
+  tile.setTextColor(stale ? TFT_DARKGREY : unitColor);
+  drawDeg(tile, unit, TILE_W - 5, 4, true);
+  tile.setFont(&fonts::FreeSansBold24pt7b);
+  tile.setTextDatum(middle_center);
+  tile.setTextColor(stale ? TFT_DARKGREY : TFT_WHITE);
+  if (tile.textWidth(num) > TILE_W - 4) tile.setFont(&fonts::FreeSansBold18pt7b);
+  tile.drawString(num, TILE_W / 2, TILE_H / 2 + 8);
+  tile.pushSprite(RING + (slot % 3) * (TILE_W + 1), TILE_Y + (slot / 3) * (TILE_H + 1));
+}
+
+static void drawTile(int slot) {
+  const Item& it = items[TILE_ITEMS[slot]];
 
   char unit[8] = "";
   uint16_t unitColor = TFT_LIGHTGREY;
@@ -382,15 +470,7 @@ static void drawTile(int slot) {
     default:        num[0] = '\0'; break;
   }
   if (!it.lastMs) strcpy(num, "--");
-  tile.setTextColor(stale ? TFT_DARKGREY : unitColor);
-  drawDeg(tile, unit, TILE_W - 5, 4, true);
-
-  tile.setFont(&fonts::FreeSansBold24pt7b);
-  tile.setTextDatum(middle_center);
-  tile.setTextColor(stale ? TFT_DARKGREY : TFT_WHITE);
-  if (tile.textWidth(num) > TILE_W - 4) tile.setFont(&fonts::FreeSansBold18pt7b);
-  tile.drawString(num, TILE_W / 2, TILE_H / 2 + 8);
-  tile.pushSprite(RING + (slot % 3) * (TILE_W + 1), TILE_Y + (slot / 3) * (TILE_H + 1));
+  pushTile(slot, it.label, unit, unitColor, num, isStale(it));
 }
 
 // Where a ray from the ring centre at angle a (radians, clockwise from the
@@ -423,30 +503,42 @@ static void drawWindRing() {
     lcd.fillRect(320 - RING, RING_T, RING, RING_B - RING_T, RING_BG);
     drawRingTicks();
     ringDirty = false;
-    arrowShown = false;
+    nShown = 0;
   }
-  const Item& awa = items[2];
-  int p[6];
-  uint16_t color = 0;
-  if (awa.lastMs) {
-    const float step = 5.f / 57.29578f;       // snap to 5°
-    const float a = roundf(awa.value / step) * step;   // SignalK: + starboard, − port
-    ringPoint(a, RING - 1, p[0], p[1]);       // tip, pointing in
-    ringPoint(a - 0.09f, 0, p[2], p[3]);      // base on the outer edge, ±5°
-    ringPoint(a + 0.09f, 0, p[4], p[5]);
-    color = isStale(awa) ? TFT_DARKGREY : (a < 0 ? TFT_RED : TFT_GREEN);
+  const float step = 5.f / 57.29578f;         // snap to 5°
+  Marker m[3];
+  memset(m, 0, sizeof(m));                    // padding too: shown[] is memcmp'd
+  int n = 0;
+  auto add = [&](float a, bool in, uint16_t color, bool hollow) {
+    a = roundf(a / step) * step;
+    Marker& k = m[n++];
+    ringPoint(a, in ? RING - 1 : 0, k.p[0], k.p[1]);           // tip
+    ringPoint(a - 0.09f, in ? 0 : RING - 1, k.p[2], k.p[3]);   // base, ±5°
+    ringPoint(a + 0.09f, in ? 0 : RING - 1, k.p[4], k.p[5]);
+    k.color = color;
+    k.hollow = hollow;
+  };
+  const Item& awa = items[2];                 // SignalK: + starboard, − port
+  if (awa.lastMs)
+    add(awa.value, true, isStale(awa) ? TFT_DARKGREY : (awa.value < 0 ? TFT_RED : TFT_GREEN), false);
+  const SgState s = sgSnapshot();
+  if (!sgStale(s)) {
+    if (!isnan(s.recHdg) && !isnan(s.hdg)) add((s.recHdg - s.hdg) / 57.29578f, false, TFT_WHITE, false);
+    if (!isnan(s.expAwa)) add(s.expAwa / 57.29578f, true, TFT_YELLOW, true);
   }
-  if (arrowShown && awa.lastMs && color == arrowColor && !memcmp(p, arrowPts, sizeof(p))) return;
-  if (arrowShown) {
-    lcd.fillTriangle(arrowPts[0], arrowPts[1], arrowPts[2], arrowPts[3], arrowPts[4], arrowPts[5], RING_BG);
-    drawRingTicks();
-    arrowShown = false;
+  if (n == nShown && !memcmp(m, shown, n * sizeof(Marker))) return;
+  for (int i = 0; i < nShown; i++) {
+    const int* p = shown[i].p;
+    lcd.fillTriangle(p[0], p[1], p[2], p[3], p[4], p[5], RING_BG);
   }
-  if (!awa.lastMs) return;
-  lcd.fillTriangle(p[0], p[1], p[2], p[3], p[4], p[5], color);
-  memcpy(arrowPts, p, sizeof(p));
-  arrowColor = color;
-  arrowShown = true;
+  if (nShown) drawRingTicks();
+  for (int i = 0; i < n; i++) {
+    const int* p = m[i].p;
+    if (m[i].hollow) lcd.drawTriangle(p[0], p[1], p[2], p[3], p[4], p[5], m[i].color);
+    else             lcd.fillTriangle(p[0], p[1], p[2], p[3], p[4], p[5], m[i].color);
+  }
+  memcpy(shown, m, sizeof(m));
+  nShown = n;
 }
 
 static void drawInstruments() {
@@ -468,6 +560,59 @@ static void drawInstruments() {
   fmtValue(pos, buf, sizeof(buf));
   row.setTextColor(isStale(pos) ? TFT_DARKGREY : TFT_WHITE);
   row.drawString(buf, 140, 2);
+  row.pushSprite(0, 240 - ROW_H);
+}
+
+// ── SailinGrace page ─────────────────────────────────────────────────
+static void fmtNum(char* buf, size_t n, const char* fmt, float v) {
+  if (isnan(v)) snprintf(buf, n, "--"); else snprintf(buf, n, fmt, v);
+}
+
+static void drawSailinGrace() {
+  const SgState s = sgSnapshot();
+  const bool stale = sgStale(s);
+  char num[16], unit[16];
+
+  fmtNum(num, sizeof(num), "%.0f", s.polar);
+  pushTile(0, "POLAR", "%", TFT_LIGHTGREY, num, stale);
+
+  fmtNum(num, sizeof(num), "%03.0f", isnan(s.recHdg) ? NAN : fmodf(s.recHdg + 360.f, 360.f));
+  uint16_t c = TFT_LIGHTGREY;
+  strcpy(unit, "\xB0");
+  if (!isnan(s.recHdg) && !isnan(s.hdg)) {    // steer cue: how far, which way
+    const float d = fmodf(s.recHdg - s.hdg + 540.f, 360.f) - 180.f;
+    snprintf(unit, sizeof(unit), d < 0 ? "<%.0f\xB0" : "%.0f\xB0>", fabsf(d));
+    c = d < 0 ? TFT_RED : TFT_GREEN;
+  }
+  pushTile(1, "REC", unit, c, num, stale);
+
+  fmtNum(num, sizeof(num), "%.1f", s.expVmg);
+  pushTile(2, "VMG", "kn", TFT_LIGHTGREY, num, stale);
+
+  fmtNum(num, sizeof(num), "%.1f", s.tws);
+  pushTile(3, "TWS", "kn", TFT_LIGHTGREY, num, stale);
+
+  fmtNum(num, sizeof(num), "%.0f", isnan(s.twa) ? NAN : fabsf(s.twa));
+  c = TFT_LIGHTGREY;
+  strcpy(unit, "\xB0");
+  if (!isnan(s.twa)) { strcpy(unit, s.twa < 0 ? "\xB0 P" : "\xB0 S"); c = s.twa < 0 ? TFT_RED : TFT_GREEN; }
+  pushTile(4, "TWA", unit, c, num, stale);
+
+  fmtNum(num, sizeof(num), "%.1f", s.curKt);
+  fmtNum(unit, sizeof(unit), "%03.0f\xB0", s.curSet);
+  pushTile(5, "CUR", unit, TFT_LIGHTGREY, num, stale);
+
+  drawWindRing();
+
+  row.fillScreen(TFT_BLACK);
+  row.setTextColor(TFT_CYAN);
+  row.drawString("SAIL", 4, 2);
+  row.drawString("UP", 120, 2);
+  row.drawString("HELM", 210, 2);
+  row.setTextColor(stale ? TFT_DARKGREY : TFT_WHITE);
+  row.drawString(s.sail, 40, 2);
+  row.drawString(s.sailUp, 142, 2);
+  row.drawString(s.helm, 248, 2);
   row.pushSprite(0, 240 - ROW_H);
 }
 
@@ -504,6 +649,12 @@ static void drawStatus() {
   snprintf(buf, sizeof(buf), "%luh %02lum %02lus", (unsigned long)(up / 3600),
            (unsigned long)(up / 60 % 60), (unsigned long)(up % 60));
   statusLine(7, "Uptime", buf);
+  const SgState sgs = sgSnapshot();
+  if (!sgResolved) snprintf(buf, sizeof(buf), "%s.local  resolving", SG_HOST);
+  else if (sgs.lastMs) snprintf(buf, sizeof(buf), "%s:%d  HTTP %d  %lus ago", sgIp.toString().c_str(), SG_PORT,
+                                (int)sgHttp, (unsigned long)((millis() - sgs.lastMs) / 1000));
+  else snprintf(buf, sizeof(buf), "%s:%d  HTTP %d", sgIp.toString().c_str(), SG_PORT, (int)sgHttp);
+  statusLine(8, "Grace", buf, sgStale(sgs) ? TFT_ORANGE : TFT_WHITE);
   row.fillScreen(TFT_BLACK);
   row.setTextColor(TFT_DARKGREY);
   row.drawCenterString("tap to change page", 160, 2);
@@ -514,6 +665,7 @@ static void drawPage() {
   drawHeader();
   switch (page) {
     case PAGE_INSTR:  drawInstruments(); break;
+    case PAGE_SG:     drawSailinGrace(); break;
     case PAGE_FLOW:
       for (int i = 0; i < N_ITEMS; i++) drawRow(i);
       drawFooter();
@@ -554,6 +706,7 @@ void setup() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.printf("WiFi: joining %s\n", WIFI_SSID);
   MDNS.begin("sg-display");
+  xTaskCreatePinnedToCore(sgTask, "sg", 8192, nullptr, 1, nullptr, 0);
 }
 
 void loop() {
