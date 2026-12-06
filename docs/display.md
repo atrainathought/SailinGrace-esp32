@@ -74,6 +74,11 @@ WebSockets and ArduinoJson.
 | DPT | `environment.depth.belowTransducer` |
 | POS | `navigation.position` |
 
+The Pi doesn't compute true wind, so the display does: TWS/TWA come from the
+water-referenced triangle on STW, AWS and AWA (x = AWS·cos AWA − STW,
+y = AWS·sin AWA), recomputed on each delta that touches one of them while all
+three are fresh. Source shows as `calc`. A fresh server value takes precedence.
+
 Speeds are shown in knots, depth in metres and angles in degrees. A value
 turns grey (stale) when it hasn't updated for 5 s (`STALE_S`). Rates are
 averaged over 2 s, and the screen redraws every 500 ms.
@@ -104,9 +109,6 @@ the header show which page is open.
 
 ## Not yet
 
-- 🔄 True wind calculation. TWS/TWA are subscribed and appear on the Data
-  flow page only if the server provides them. The display doesn't compute
-  them yet.
 - ⏳ SD logging (backlog).
 - ⏳ SailinGrace outputs (design pending).
 - ⏳ Pi as a WiFi access point. For now the display joins the house WiFi.
