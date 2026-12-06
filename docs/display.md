@@ -1,0 +1,112 @@
+# Bench instrument display
+
+**Last Updated**: 2026-12-05
+
+Firmware in [`../firmware-display/`](../firmware-display/) for an
+ESP32-2432S028 ("Cheap Yellow Display"). It shows live SignalK data from
+the Pi's signalk-server on a 2.8" touchscreen.
+
+**This is a bench and demo device only.** It runs indoors on house power and
+is never connected to a boat bus. It is read-only to SignalK and never writes
+to the server. It is separate from the race logger in
+[`../firmware/`](../firmware/).
+
+## Hardware
+
+ESP32-2432S028: 2.8" ILI9341 (320x240, landscape), XPT2046 resistive touch,
+RGB LED, microSD slot (unused), CH340 USB. Pins are in
+[`config.h`](../firmware-display/src/config.h) and match this board revision
+(audio enable on GPIO4, RGB red on GPIO22).
+
+| Function | Pins |
+|---|---|
+| Display (HSPI) | SCK 14, MOSI 13, MISO 12, CS 15, DC 2, no RST. Backlight 21, active HIGH |
+| Touch (VSPI) | SCK 25, MOSI 32, MISO 39, CS 33, IRQ 36. 39 and 36 are input-only |
+| RGB LED | R 22, G 16, B 17, active LOW |
+| Speaker amp enable | GPIO4, active LOW, held HIGH (off) |
+
+The display and touch use separate SPI buses. Don't rely on the touch IRQ
+alone; the firmware polls `getTouch()`.
+
+**Touch calibration** is set in the `LGFX` class in `main.cpp`, not in
+`config.h`. The raw ADC range was measured by pressing the corners of this
+board: `x_min = 300, x_max = 3900, y_min = 3800, y_max = 200`.
+
+**Mirrored-Y gotcha:** in landscape the raw touch Y axis runs right to left.
+To un-mirror it, `y_min` is set *greater* than `y_max`. If taps land on the
+wrong side of the screen, check this before changing the rotation.
+
+## Build and flash
+
+```bash
+cp firmware-display/src/secrets_template.h firmware-display/src/secrets.h
+# edit WIFI_SSID / WIFI_PASSWORD (house WiFi)
+cd firmware-display && pio run -t upload --upload-port /dev/ttyUSB1
+pio device monitor -b 115200     # optional: serial log
+```
+
+`secrets.h` is gitignored (`firmware-display/src/secrets.h` in
+[`.gitignore`](../.gitignore)), so don't commit it. The upload speed is 921600.
+If uploads are flaky, drop it to 460800 in `platformio.ini`. Libraries are
+pinned in [`platformio.ini`](../firmware-display/platformio.ini): LovyanGFX,
+WebSockets and ArduinoJson.
+
+## Data path
+
+1. Joins house WiFi in STA mode and advertises itself over mDNS as `sg-display`.
+2. Resolves `trainapi4.local` over mDNS (`SK_HOST`), retrying every 5 s until
+   it gets an answer.
+3. Opens `ws://<ip>:3000/signalk/v1/stream?subscribe=none` and reconnects
+   every 3 s if the connection drops.
+4. On connect, sends one subscribe message for context `vessels.self` with
+   `policy: instant` and `minPeriod: 200` ms for each of these paths:
+
+| Label | Path |
+|---|---|
+| STW | `navigation.speedThroughWater` |
+| AWS | `environment.wind.speedApparent` |
+| AWA | `environment.wind.angleApparent` |
+| TWS | `environment.wind.speedTrue` |
+| TWA | `environment.wind.angleTrueWater` |
+| HDG | `navigation.headingMagnetic` |
+| SOG | `navigation.speedOverGround` |
+| COG | `navigation.courseOverGroundTrue` |
+| DPT | `environment.depth.belowTransducer` |
+| POS | `navigation.position` |
+
+Speeds are shown in knots, depth in metres and angles in degrees. A value
+turns grey (stale) when it hasn't updated for 5 s (`STALE_S`). Rates are
+averaged over 2 s, and the screen redraws every 500 ms.
+
+## Pages
+
+Tap anywhere to cycle through the pages (debounced to 300 ms). The dots in
+the header show which page is open.
+
+- **Instruments:** a 3x2 grid of tiles for STW, AWS, AWA, HDG (°M), SOG and
+  DPT, with a COG/POS strip along the bottom. A ring around the tiles shows an
+  apparent wind arrow at the AWA bearing (bow at top centre). The arrow points
+  inward, snaps to 5°, and is green for starboard, red for port, and grey when
+  stale. The AWA tile uses the same colours for its S/P suffix.
+- **Data flow:** one row per subscribed path showing the value, update rate,
+  `$source` and age. A footer shows the overall delta rate, uptime and IP.
+- **Status:** WiFi SSID/RSSI, IP, server (`trainapi4.local` IP:port), stream
+  state, delta rate, live path count, heap (free and minimum) and uptime.
+
+## LED
+
+| Colour | Meaning |
+|---|---|
+| Red | No WiFi |
+| Blue | WiFi up, SignalK not connected |
+| Green | Data flowing (a subscribed path updated in the last 5 s) |
+| Yellow | SignalK connected, but no data in 5 s |
+
+## Not yet
+
+- 🔄 True wind calculation. TWS/TWA are subscribed and appear on the Data
+  flow page only if the server provides them. The display doesn't compute
+  them yet.
+- ⏳ SD logging (backlog).
+- ⏳ SailinGrace outputs (design pending).
+- ⏳ Pi as a WiFi access point. For now the display joins the house WiFi.
