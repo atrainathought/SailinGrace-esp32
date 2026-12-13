@@ -132,5 +132,15 @@ the header show which page is open.
 
 ## Not yet
 
-- ⏳ SD logging (backlog).
+- ⏳ SD logging — backlog, low priority. The same data is already logged
+  twice: the race logger (`firmware/`) writes NDJSON to SD, and the Pi's
+  delta logger records everything signalk-server sees. Worth doing only if
+  the display needs to record something neither has (e.g. SailinGrace
+  outputs). The SD slot's pins on this board are unverified (the usual
+  layout is CS 5, SCK 18, MISO 19, MOSI 23).
+- ⏳ True wind disagrees between pages. The display's own TWS/TWA (Data
+  flow) is the instant triangle; SailinGrace's (SailinGrace page) is
+  filter-smoothed, and lags the simulator's step changes badly (2026-12-12:
+  AWA −30°, AWS 20, STW 6.5 → display 14.7 kn / 43° P, app 8.6 kn / 3° S).
+  Not yet investigated on the app side.
 - ⏳ Pi as a WiFi access point. For now the display joins the house WiFi.
