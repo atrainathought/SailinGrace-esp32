@@ -10,6 +10,9 @@ firmware/.piolibdeps/
 firmware/.vscode/
 firmware/.clang_complete
 firmware/.gcc-flags.json
+# Written by the ESP32-S3 build (IDF component manager)
+firmware/src/idf_component.yml
+firmware/src/idf_component.yml.orig
 
 # Python (tools/)
 __pycache__/
@@ -29,3 +32,7 @@ data/captures/
 
 # N2K bench simulator
 firmware-n2ksim/.pio/
+
+# Bench instrument display
+firmware-display/.pio/
+firmware-display/src/secrets.h
