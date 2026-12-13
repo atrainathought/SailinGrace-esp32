@@ -79,6 +79,13 @@ Raw captures saved under [`captures/`](../captures/)
 (`lynx_nmea_192.168.0.15_*.log`, `…0.16_*.log`). All sentence types above are
 already covered by `backend/services/sensors/nmea0183.py`.
 
+[`instrument_samples_2026-05-31.csv`](instrument_samples_2026-05-31.csv) is
+SailinGrace's `instrument_samples` table exported that day. Only the
+`source = nmea0183` rows (666, 13:37–13:50Z) are Lynx — parsed dockside
+through the relay below, just after the raw captures; BSP reads 0. The
+`source = signalk` rows (3,005, 01:36–11:17Z) are the SignalK simulator
+(constant 6.5 kn BSP), not boat data.
+
 ---
 
 ## Why WSL2 can't just connect (the core problem)
